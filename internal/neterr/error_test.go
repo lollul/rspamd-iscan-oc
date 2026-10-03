@@ -1,7 +1,10 @@
 package neterr
 
 import (
+	"context"
+	"io"
 	"net"
+	"os"
 	"testing"
 
 	"github.com/fho/rspamd-iscan/internal/testutils/assert"
@@ -28,4 +31,12 @@ func TestIsRetryableError_ClosedConnection(t *testing.T) {
 	t.Logf("error: %v", err)
 	assert.Error(t, err)
 	assert.Equal(t, true, IsRetryableError(err))
+}
+
+func TestIsRetryableError_TimeoutsAndEOF(t *testing.T) {
+	assert.Equal(t, true, IsRetryableError(io.EOF))
+	assert.Equal(t, true, IsRetryableError(io.ErrUnexpectedEOF))
+	assert.Equal(t, true, IsRetryableError(os.ErrDeadlineExceeded))
+	assert.Equal(t, true, IsRetryableError(context.DeadlineExceeded))
+	assert.Equal(t, false, IsRetryableError(nil))
 }

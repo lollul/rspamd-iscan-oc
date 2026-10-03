@@ -8,14 +8,18 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
+	"time"
 )
 
+const defaultHTTPTimeout = 60 * time.Second
+
 type Client struct {
-	checkURL string
-	hamURL   string
-	spamURL  string
-	logger   *slog.Logger
-	password string
+	checkURL   string
+	hamURL     string
+	spamURL    string
+	logger     *slog.Logger
+	password   string
+	httpClient *http.Client
 }
 
 func New(logger *slog.Logger, url, password string) *Client {
@@ -25,6 +29,9 @@ func New(logger *slog.Logger, url, password string) *Client {
 		spamURL:  url + "/learnspam",
 		logger:   logger.WithGroup("rspamc").With("server", url),
 		password: password,
+		httpClient: &http.Client{
+			Timeout: defaultHTTPTimeout,
+		},
 	}
 }
 
@@ -62,17 +69,16 @@ func (c *Client) logResp(ctx context.Context, resp *http.Response) {
 func (c *Client) sendRequest(ctx context.Context, url string, msg io.Reader, result any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, msg)
 	if err != nil {
-		return nil
+		return err
 	}
 
 	c.logReq(ctx, req)
 
 	req.Header.Add("password", c.password)
 
-	// TODO: use custom client with configured timeouts
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil
+		return err
 	}
 
 	defer func() {

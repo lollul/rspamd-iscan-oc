@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"slices"
 	"strconv"
@@ -21,8 +22,10 @@ import (
 )
 
 const (
-	hdrPrefix      = "X-rspamd-iscan-"
-	hdrRspamdScore = hdrPrefix + "Score"
+	hdrPrefix            = "X-rspamd-iscan-"
+	hdrRspamdScore       = hdrPrefix + "Score"
+	defaultLearnInterval = 10 * time.Minute
+	defaultRspamdTimeout = 60 * time.Second
 )
 
 type RspamdClient interface {
@@ -86,7 +89,7 @@ func NewClient(cfg *Config) (*Client, error) {
 		undetectedMailbox:       cfg.UndetectedMailboxName,
 		rspamc:                  cfg.Rspamc,
 		spamTreshold:            cfg.SpamTreshold,
-		learnInterval:           30 * time.Minute,
+		learnInterval:           defaultLearnInterval,
 		backupMailbox:           cfg.BackupMailbox,
 		tempDir:                 cfg.TempDir,
 		keepTempFiles:           cfg.KeepTempFiles,
@@ -140,10 +143,12 @@ func (c *Client) learn(srcMailbox, destMailbox string, markAsSeen bool, learnFn 
 		logger.Debug("fetched message")
 
 		// TODO: retry Check if it failed with a temporary error
+		learnCtx, learnCancel := context.WithTimeout(context.Background(), defaultRspamdTimeout)
 		err = learnFn(
-			context.TODO(),
+			learnCtx,
 			msg.Message,
 		)
+		learnCancel()
 		if err != nil {
 			logger.Warn("learning message failed", "error", err,
 				"event", "rspamd.msg_learn_failed")
@@ -352,7 +357,9 @@ func (c *Client) downloadAndScan(msg *imapclt.Message) (*scannedMail, error) {
 		return nil, fmt.Errorf("setting %q file position to beginning failed: %w", tmpFile.Name(), err)
 	}
 	// TODO: retry Check if it failed with a temporary error
-	scanResult, err := c.rspamc.Check(context.Background(), tmpFile)
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), defaultRspamdTimeout)
+	scanResult, err := c.rspamc.Check(checkCtx, tmpFile)
+	checkCancel()
 	if err != nil {
 		errCleanupfn()
 		return nil, err
@@ -509,7 +516,12 @@ func (c *Client) Monitor() error {
 			if !ok {
 				c.logger.Debug("event channel was closed")
 				_ = monitorCancelFn()
-				return nil
+				select {
+				case <-c.stopCh:
+					return nil
+				default:
+					return fmt.Errorf("imap event channel closed: %w", net.ErrClosed)
+				}
 			}
 
 			if err := monitorCancelFn(); err != nil {
@@ -527,10 +539,7 @@ func (c *Client) Monitor() error {
 			}
 
 		case <-c.stopCh:
-			if err := monitorCancelFn(); err != nil {
-				return err
-			}
-
+			_ = monitorCancelFn()
 			return nil
 		}
 	}
@@ -559,8 +568,8 @@ func (c *Client) Stop() error {
 
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
-		c.wgRun.Wait()
 		err = c.clt.Close()
+		c.wgRun.Wait()
 	})
 
 	return err

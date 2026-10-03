@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	defChanBufSiz = 1
-	dialTimeout   = 120 * time.Second
+	defChanBufSiz   = 1
+	dialTimeout     = 120 * time.Second
+	tcpKeepAlive    = 30 * time.Second
+	idleStopTimeout = 10 * time.Second
 )
 
 type Client struct {
@@ -79,7 +81,10 @@ func (c *Client) Connect() error {
 		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
 			Mailbox: c.mailboxUpdateHandler,
 		},
-		Dialer:      &net.Dialer{Timeout: dialTimeout},
+		Dialer: &net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: tcpKeepAlive,
+		},
 		DebugWriter: debugWriter,
 	})
 	if err != nil {
@@ -225,20 +230,60 @@ func (c *Client) Monitor(mailbox string) (
 		return ch, func() error { return nil }, nil
 	}
 
+	var closeChOnce sync.Once
+	safeCloseCh := func() {
+		closeChOnce.Do(func() {
+			c.mu.Lock()
+			if c.newMessagesCh == ch {
+				c.newMessagesCh = nil
+			}
+			c.mu.Unlock()
+			close(ch)
+		})
+	}
+
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+
 	c.setNewMessagesCH(ch)
 
 	idlecmd, err := c.clt.Idle()
 	if err != nil {
-		c.setNewMessagesCH(nil)
-		close(ch)
+		safeCloseCh()
 		return nil, nil, err
 	}
 
+	// Watch for unexpected connection loss while idling
+	go func() {
+		select {
+		case <-c.clt.Closed():
+			logger.Debug("underlying imap connection closed while monitoring")
+			safeCloseCh()
+		case <-stopCh:
+		}
+	}()
+
 	return ch, func() error {
-		logger.Debug("stopping idle command")
-		err := errors.Join(idlecmd.Close(), idlecmd.Wait())
-		c.setNewMessagesCH(nil)
-		close(ch)
+		var err error
+		stopOnce.Do(func() {
+			close(stopCh)
+			logger.Debug("stopping idle command")
+
+			done := make(chan error, 1)
+			go func() {
+				done <- errors.Join(idlecmd.Close(), idlecmd.Wait())
+			}()
+
+			select {
+			case err = <-done:
+			case <-time.After(idleStopTimeout):
+				logger.Warn("stopping idle command timed out, closing connection", "timeout", idleStopTimeout)
+				_ = c.clt.Close()
+				err = fmt.Errorf("stopping idle command timed out: %w", os.ErrDeadlineExceeded)
+			}
+
+			safeCloseCh()
+		})
 		return err
 	}, nil
 }

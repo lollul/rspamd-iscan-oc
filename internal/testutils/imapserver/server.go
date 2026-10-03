@@ -2,6 +2,7 @@ package imapserver
 
 import (
 	"errors"
+	"net"
 	"testing"
 
 	"github.com/emersion/go-imap/v2/imapserver"
@@ -25,10 +26,15 @@ type Server struct {
 }
 
 func StartServer(t *testing.T) *Server {
+	ln, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("listening on local port failed: %s", err)
+	}
+
 	srv := Server{
 		UserName:          "user",
 		UserPasswd:        "none",
-		ListenAddr:        "localhost:10143",
+		ListenAddr:        ln.Addr().String(),
 		ch:                make(chan error, 2),
 		InboxMailBox:      "INBOX",
 		ScanMailbox:       "unscanned",
@@ -59,7 +65,7 @@ func StartServer(t *testing.T) *Server {
 
 	t.Cleanup(func() { _ = isrv.Close() })
 	go func() {
-		err := isrv.ListenAndServe(srv.ListenAddr)
+		err := isrv.Serve(ln)
 		srv.ch <- err
 		close(srv.ch)
 	}()
