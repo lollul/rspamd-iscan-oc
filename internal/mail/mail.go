@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
@@ -16,6 +15,19 @@ import (
 // *including* the terminating CRLF
 // (https://datatracker.ietf.org/doc/html/rfc2822#section-3.5)
 const maxLineLength = 1000
+
+var (
+	// ErrMalformed is returned when an email cannot be parsed well enough to
+	// modify its headers, for example when it has no header/body separator.
+	ErrMalformed = errors.New("malformed email")
+
+	// ErrHeaderNotFound is returned when ReplaceHeader cannot find the header
+	// that should be replaced.
+	ErrHeaderNotFound = errors.New("header not found")
+
+	// ErrInvalidHeader is returned when a header cannot be serialized.
+	ErrInvalidHeader = errors.New("invalid header")
+)
 
 // Header represent a single header key-value.
 // (Fields are named as in the RFC.)
@@ -31,21 +43,21 @@ type Header struct {
 //
 // https://datatracker.ietf.org/doc/html/rfc2822#section-2.2
 func AsHeader(name, body string) ([]byte, error) {
-	nClean := strEmailHdrCharsOnly(name)
-	if len(nClean) != len(name) {
-		return nil, errors.New("header name contains an invalid character")
+	if !isValidHeaderName(name) {
+		return nil, fmt.Errorf("%w: header name contains an invalid character", ErrInvalidHeader)
 	}
 
-	bClean := strEmailHdrCharsOnly(body)
-	if len(bClean) != len(body) {
-		return nil, errors.New("header body contains an invalid character")
+	if !isValidHeaderBody(body) {
+		return nil, fmt.Errorf("%w: header body contains an invalid character", ErrInvalidHeader)
 	}
 
-	hdr := append([]byte(nClean), ':', ' ')
-	hdr = append(hdr, []byte(bClean)...)
+	hdr := make([]byte, 0, len(name)+len(body)+4)
+	hdr = append(hdr, name...)
+	hdr = append(hdr, ':', ' ')
+	hdr = append(hdr, body...)
 	hdr = append(hdr, '\r', '\n')
 	if len(hdr) > maxLineLength {
-		return nil, errors.New("header is too long")
+		return nil, fmt.Errorf("%w: header is too long", ErrInvalidHeader)
 	}
 
 	return hdr, nil
@@ -65,19 +77,21 @@ func AsHeaders(hdrs []*Header) ([]byte, error) {
 		result = append(result, bHdr...)
 	}
 
-	return slices.Clip(result), nil
+	return result, nil
 }
 
 // AddHeaders inserts additional headers to the e-mail at [path].
 // The file must be in RFC2822 format.
 func AddHeaders(path string, headers []byte) error {
-	tmpfileFd, err := os.CreateTemp("", filepath.Base(path))
+	tmpfileFd, err := createTempInSameDir(path)
 	if err != nil {
 		return err
 	}
 
 	emailFd, err := os.Open(path)
 	if err != nil {
+		_ = tmpfileFd.Close()
+		_ = os.Remove(tmpfileFd.Name())
 		return err
 	}
 	defer emailFd.Close()
@@ -97,7 +111,12 @@ func AddHeaders(path string, headers []byte) error {
 		)
 	}
 
-	return os.Rename(tmpfileFd.Name(), path)
+	if err := os.Rename(tmpfileFd.Name(), path); err != nil {
+		delErr := os.Remove(tmpfileFd.Name())
+		return errors.Join(err, delErr)
+	}
+
+	return nil
 }
 
 // addHeaders reads an email from in, inserts the additional headers and writes
@@ -106,71 +125,55 @@ func addHeaders(in io.Reader, out io.Writer, hdrs []byte) error {
 	emailBr := bufio.NewReader(in)
 	tmpfileBw := bufio.NewWriter(out)
 
-	buf := make([]byte, 4096)
-
 	for {
-		n, err := emailBr.Read(buf)
-		if err != nil {
-			if err == io.EOF { //nolint:errorlint // errors.Is unnecessary here
-				return errors.New("header end not found")
-			}
-			return fmt.Errorf("reading email failed: %w", err)
-		}
+		line, readErr := emailBr.ReadBytes('\n')
+		if len(line) > 0 {
+			if isBlankLine(line) {
+				eol := lineEnding(line)
+				if err := writeHeadersWithEOL(tmpfileBw, hdrs, eol); err != nil {
+					return err
+				}
 
-		idx := bytes.Index(buf[:n], []byte("\r\n\r\n"))
-		if idx != -1 {
-			// header end found, copy up to the delim
-			_, err = tmpfileBw.Write(buf[:idx])
-			if err != nil {
+				if _, err := tmpfileBw.Write(line); err != nil {
+					return fmt.Errorf("writing failed: %w", err)
+				}
+
+				if _, err := io.Copy(tmpfileBw, emailBr); err != nil {
+					return fmt.Errorf("copying email failed: %w", err)
+				}
+
+				if err := tmpfileBw.Flush(); err != nil {
+					return fmt.Errorf("flushing buffer failed: %w", err)
+				}
+
+				return nil
+			}
+
+			if _, err := tmpfileBw.Write(line); err != nil {
 				return fmt.Errorf("copying data failed: %w", err)
 			}
-
-			// +2 to skip the \r\n of the last header line, all
-			// lines in hdrs are already expected to be \r\n
-			// terminated
-			buf = buf[idx+2 : n]
-			break
 		}
 
-		_, err = tmpfileBw.Write(buf[:n])
-		if err != nil {
-			return fmt.Errorf("copying data failed: %w", err)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return fmt.Errorf("%w: header end not found", ErrMalformed)
+			}
+			return fmt.Errorf("reading email failed: %w", readErr)
 		}
 	}
-
-	if _, err := tmpfileBw.Write([]byte("\r\n")); err != nil {
-		return fmt.Errorf("writing failed: %w", err)
-	}
-
-	if _, err := tmpfileBw.Write(hdrs); err != nil {
-		return fmt.Errorf("writing failed: %w", err)
-	}
-
-	// write remaining data from already read buffer
-	if _, err := tmpfileBw.Write(buf); err != nil {
-		return fmt.Errorf("writing failed: %w", err)
-	}
-
-	if _, err := io.Copy(tmpfileBw, emailBr); err != nil {
-		return fmt.Errorf("copying email failed: %w", err)
-	}
-
-	if err := tmpfileBw.Flush(); err != nil {
-		return fmt.Errorf("flushing buffer failed: %w", err)
-	}
-
-	return nil
 }
 
 // ReplaceHeader replaces the first occurrence of a header in the e-mail at [path].
 func ReplaceHeader(path string, hdr Header) error {
-	tmpfileFd, err := os.CreateTemp("", filepath.Base(path))
+	tmpfileFd, err := createTempInSameDir(path)
 	if err != nil {
 		return err
 	}
 
 	emailFd, err := os.Open(path)
 	if err != nil {
+		_ = tmpfileFd.Close()
+		_ = os.Remove(tmpfileFd.Name())
 		return err
 	}
 	defer emailFd.Close()
@@ -190,7 +193,12 @@ func ReplaceHeader(path string, hdr Header) error {
 		)
 	}
 
-	return os.Rename(tmpfileFd.Name(), path)
+	if err := os.Rename(tmpfileFd.Name(), path); err != nil {
+		delErr := os.Remove(tmpfileFd.Name())
+		return errors.Join(err, delErr)
+	}
+
+	return nil
 }
 
 // replaceHeader reads an email from in, replaces the first occurrence of the
@@ -200,87 +208,141 @@ func replaceHeader(in io.Reader, out io.Writer, hdr Header) error {
 	tmpfileBw := bufio.NewWriter(out)
 
 	prefix := []byte(hdr.Name + ":")
-	replacement := []byte(hdr.Name + ": " + hdr.Body + "\r\n")
 	replaced := false
 	skipContinuation := false // true when skipping FWS continuation lines of the old header
-	headerEnded := false      // true after the blank line separator is found
 
-	lineScanner := bufio.NewScanner(emailBr)
-	lineScanner.Buffer(make([]byte, 0, 4096), 16384)
+	for {
+		line, readErr := emailBr.ReadBytes('\n')
+		if len(line) > 0 {
+			if isBlankLine(line) {
+				if !replaced {
+					return fmt.Errorf("%w: header %q not found", ErrHeaderNotFound, hdr.Name)
+				}
 
-	for lineScanner.Scan() {
-		line := lineScanner.Bytes()
+				if _, err := tmpfileBw.Write(line); err != nil {
+					return fmt.Errorf("writing failed: %w", err)
+				}
 
-		// Blank line signals end of headers (Scanner strips \r\n, so empty == \r\n\r\n)
-		if len(line) == 0 {
-			if !replaced {
-				return fmt.Errorf("header %q not found", hdr.Name)
+				if _, err := io.Copy(tmpfileBw, emailBr); err != nil {
+					return fmt.Errorf("copying email failed: %w", err)
+				}
+
+				if err := tmpfileBw.Flush(); err != nil {
+					return fmt.Errorf("flushing buffer failed: %w", err)
+				}
+
+				return nil
 			}
 
-			if _, err := tmpfileBw.Write([]byte("\r\n")); err != nil {
-				return fmt.Errorf("writing failed: %w", err)
+			skipLine := false
+			if skipContinuation {
+				if line[0] == ' ' || line[0] == '\t' {
+					skipLine = true
+				} else {
+					skipContinuation = false
+				}
 			}
 
-			headerEnded = true
-			continue // Continue to copy body lines
+			if !skipLine {
+				if !replaced && headerLineMatches(line, prefix) {
+					eol := lineEnding(line)
+					replacement := make([]byte, 0, len(hdr.Name)+len(hdr.Body)+4)
+					replacement = append(replacement, hdr.Name...)
+					replacement = append(replacement, ':', ' ')
+					replacement = append(replacement, sanitizeHeaderValue(hdr.Body)...)
+					replacement = append(replacement, eol...)
+
+					if _, err := tmpfileBw.Write(replacement); err != nil {
+						return fmt.Errorf("writing failed: %w", err)
+					}
+
+					replaced = true
+					skipContinuation = true
+				} else {
+					if _, err := tmpfileBw.Write(line); err != nil {
+						return fmt.Errorf("copying data failed: %w", err)
+					}
+				}
+			}
 		}
 
-		// Once headers have ended, we're in the body - just copy lines as-is
-		if headerEnded {
-			if _, err := tmpfileBw.Write(line); err != nil {
-				return fmt.Errorf("copying data failed: %w", err)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return fmt.Errorf("%w: header end not found", ErrMalformed)
 			}
-			if _, err := tmpfileBw.Write([]byte("\r\n")); err != nil {
-				return fmt.Errorf("copying data failed: %w", err)
-			}
-			continue
-		}
-
-		// Skip continuation lines, if currently inside the replaced header block.
-		// Per RFC5322 §2.2.3, folded lines must start with whitespace (FWS).
-		if skipContinuation {
-			if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
-				continue // Skip physical continuation line
-			}
-
-			skipContinuation = false // Stop skipping; this line belongs to the next section/header
-		}
-
-		if !replaced && bytes.HasPrefix(bytes.ToUpper(line), bytes.ToUpper(prefix)) {
-			// Found the target header (first line of a possible folded sequence)
-			skipContinuation = true
-			if _, err := tmpfileBw.Write(replacement); err != nil {
-				return fmt.Errorf("writing failed: %w", err)
-			}
-			replaced = true
-		} else {
-			// Normal line, copy it to output
-			if _, err := tmpfileBw.Write(line); err != nil {
-				return fmt.Errorf("copying data failed: %w", err)
-			}
-			if _, err := tmpfileBw.Write([]byte("\r\n")); err != nil {
-				return fmt.Errorf("copying data failed: %w", err)
-			}
+			return fmt.Errorf("reading email failed: %w", readErr)
 		}
 	}
-	if err := lineScanner.Err(); err != nil {
-		return fmt.Errorf("reading email failed: %w", err)
+}
+
+func createTempInSameDir(path string) (*os.File, error) {
+	return os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+}
+
+func isBlankLine(line []byte) bool {
+	return bytes.Equal(line, []byte("\r\n")) || bytes.Equal(line, []byte("\n"))
+}
+
+func lineEnding(line []byte) []byte {
+	if bytes.HasSuffix(line, []byte("\r\n")) {
+		return []byte("\r\n")
 	}
 
-	if err := tmpfileBw.Flush(); err != nil {
-		return fmt.Errorf("flushing buffer failed: %w", err)
+	return []byte("\n")
+}
+
+func writeHeadersWithEOL(w io.Writer, hdrs, eol []byte) error {
+	if len(hdrs) == 0 {
+		return nil
+	}
+
+	if !bytes.Equal(eol, []byte("\r\n")) {
+		hdrs = bytes.ReplaceAll(hdrs, []byte("\r\n"), eol)
+	}
+
+	if _, err := w.Write(hdrs); err != nil {
+		return fmt.Errorf("writing failed: %w", err)
 	}
 
 	return nil
 }
 
-// strEmailHdrCharsOnly removes all non-printable ASCII chars and colons from s
-func strEmailHdrCharsOnly(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 33 && r <= 126 && r != ':' {
-			return r
+func headerLineMatches(line, prefix []byte) bool {
+	if len(line) < len(prefix) {
+		return false
+	}
+
+	return bytes.EqualFold(line[:len(prefix)], prefix)
+}
+
+func sanitizeHeaderValue(s string) string {
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+}
+
+func isValidHeaderName(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	for _, r := range s {
+		if r < 33 || r > 126 || r == ':' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isValidHeaderBody(s string) bool {
+	for _, r := range s {
+		if r == ' ' || r == '\t' {
+			continue
 		}
 
-		return -1
-	}, s)
+		if r < 33 || r > 126 {
+			return false
+		}
+	}
+
+	return true
 }

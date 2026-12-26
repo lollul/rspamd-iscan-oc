@@ -1,6 +1,7 @@
 package iscan
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -91,6 +92,40 @@ func TestProcessScanBox_DownloadAndScanFails(t *testing.T) {
 	// Ensure client is still usable
 	err = clt.ProcessScanBox()
 	assert.NoError(t, err)
+}
+
+func TestProcessScanBox_UnprocessableMessageMovedToInbox(t *testing.T) {
+	srv, clt := startServerClient(t)
+	clt.rspamc = &mock.Rspamc{
+		CheckFn: func(_ context.Context, r io.Reader) (*rspamc.CheckResult, error) {
+			buf, err := io.ReadAll(r)
+			if err != nil {
+				return nil, err
+			}
+
+			if bytes.Contains(buf, []byte(mail.HamMailSubject)) {
+				return &rspamc.CheckResult{
+					Score: 1,
+					Symbols: map[string]*rspamc.Symbol{
+						"bad": {Name: "bad name", Score: 1},
+					},
+				}, nil
+			}
+
+			return &rspamc.CheckResult{Score: 1}, nil
+		},
+	}
+
+	assert.NoError(t, clt.clt.Upload(mail.TestHamMailPath(t), srv.ScanMailbox, time.Now()))
+	assert.NoError(t, clt.clt.Upload(mail.TestSuspiciousMailPath(t), srv.ScanMailbox, time.Now()))
+
+	assert.NoError(t, clt.ProcessScanBox())
+
+	assert.Equal(t, true, mailboxIsEmpty(t, clt.clt, srv.ScanMailbox))
+	assert.Equal(t, 1, mailboxContainsMailCnt(t, clt.clt, srv.InboxMailBox, mail.HamMailSubject))
+	assert.Equal(t, 1, mailboxContainsMailCnt(t, clt.clt, srv.InboxMailBox, mail.SuspiciousMailSubject))
+	assert.Equal(t, 1, mailboxContainsMailCnt(t, clt.clt, srv.BackupMailbox, mail.SuspiciousMailSubject))
+	assert.Equal(t, 0, mailboxContainsMailCnt(t, clt.clt, srv.BackupMailbox, mail.HamMailSubject))
 }
 
 func TestRun(t *testing.T) {

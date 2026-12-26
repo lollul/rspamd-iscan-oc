@@ -459,15 +459,23 @@ func (c *Client) downloadAndScan(ctx context.Context, msg *imapclt.Message) (*sc
 			mail.Header{Name: "Subject", Body: scanResult.Subject},
 		)
 		if err != nil {
-			errCleanupfn()
-			return nil, fmt.Errorf("rewriting subject failed: %w", err)
+			if errors.Is(err, mail.ErrHeaderNotFound) {
+				logger.Warn(
+					"subject header not found, skipping subject rewrite",
+					"error", err,
+					"event", "iscan.subject_rewrite_skipped",
+				)
+			} else {
+				errCleanupfn()
+				return nil, fmt.Errorf("rewriting subject failed: %w", err)
+			}
+		} else {
+			logger.Debug(
+				"rewrote mail subject",
+				"mail.subject.old", env.Subject,
+				"mail.subject.new", scanResult.Subject,
+			)
 		}
-
-		logger.Debug(
-			"rewrote mail subject",
-			"mail.subject.old", env.Subject,
-			"mail.subject.new", scanResult.Subject,
-		)
 	}
 
 	err = addScanResultHeaders(tmpFile.Name(), scanResult)
@@ -493,9 +501,14 @@ func (c *Client) ProcessScanBox() error {
 	return c.runIMAPPhase(c.ctx, c.processScanBox)
 }
 
+func isUnprocessableMessageError(err error) bool {
+	return errors.Is(err, mail.ErrMalformed) ||
+		errors.Is(err, mail.ErrInvalidHeader)
+}
+
 func (c *Client) processScanBox(ctx context.Context) error {
 	var scannedMails []*scannedMail
-	var malformedMailsUIDs []uint32
+	var skippedMailUIDs []uint32
 	var errs []error
 
 	logger := c.logger.With("mailbox.source", c.scanMailbox)
@@ -515,7 +528,7 @@ func (c *Client) processScanBox(ctx context.Context) error {
 					"error", err,
 					"event", "imap.msg_malformed",
 				)
-				malformedMailsUIDs = append(malformedMailsUIDs, errMalformed.UID)
+				skippedMailUIDs = append(skippedMailUIDs, errMalformed.UID)
 				continue
 			}
 
@@ -525,6 +538,18 @@ func (c *Client) processScanBox(ctx context.Context) error {
 
 		sm, err := c.downloadAndScan(ctx, msg)
 		if err != nil {
+			if isUnprocessableMessageError(err) {
+				logger.Warn(
+					"email cannot be processed, moving it to inbox without scanning",
+					"mail.uid", msg.UID,
+					"mail.subject", msg.Envelope.Subject,
+					"error", err,
+					"event", "iscan.msg_unprocessable",
+				)
+				skippedMailUIDs = append(skippedMailUIDs, msg.UID)
+				continue
+			}
+
 			// TODO: abort on local tmpfile errors immediately,
 			// unlikely that the following mail won't encounter the
 			// same issue
@@ -545,18 +570,20 @@ func (c *Client) processScanBox(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 
-	if len(malformedMailsUIDs) > 0 {
+	if len(skippedMailUIDs) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		err = c.clt.Move(malformedMailsUIDs, c.inboxMailbox)
+		err = c.clt.Move(skippedMailUIDs, c.inboxMailbox)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("moving malformed mails failed: %w", err))
+			errs = append(errs, fmt.Errorf("moving unprocessable mails to inbox failed: %w", err))
+		} else {
+			logger.Info(
+				"skipped scanning of malformed or unprocessable emails, moved mails to inbox",
+				"count", len(skippedMailUIDs),
+			)
 		}
-
-		logger.Info("skipped scanning of malformed emails, moved mails to inbox",
-			"count", len(malformedMailsUIDs))
 	}
 
 	c.cntProcessedMails.Add(uint64(len(scannedMails)))
